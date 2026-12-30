@@ -30,7 +30,8 @@
       "cannot_connect": "Impossible de se connecter à REGAZ",
       "invalid_auth": "Identifiants REGAZ invalides",
       "invalid_code": "Le code est invalide ou a expiré",
-      "session_expired": "La session REGAZ a expiré. Recommencez la connexion"
+      "session_expired": "La session REGAZ a expiré. Recommencez la connexion",
+      "rate_limited": "REGAZ a temporairement limité les tentatives de connexion. Patientez 10 minutes avant de réessayer."
     },
     "abort": {
       "already_configured": "Ce compte REGAZ est déjà configuré",

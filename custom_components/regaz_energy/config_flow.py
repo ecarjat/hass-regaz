@@ -26,7 +26,13 @@ from homeassistant.helpers.selector import (
     TextSelectorType,
 )
 
-from .api import RegazApiClient, RegazApiError, RegazAuthError, RegazInvalidCodeError
+from .api import (
+    RegazApiClient,
+    RegazApiError,
+    RegazAuthError,
+    RegazInvalidCodeError,
+    RegazRateLimitError,
+)
 from .const import (
     CONF_UPDATE_INTERVAL_HOURS,
     DATA_SESSION_COOKIES,
@@ -100,6 +106,8 @@ class RegazEnergyConfigFlow(ConfigFlow, domain=DOMAIN):
                     me = await api.async_get_me()
             except RegazAuthError:
                 errors["base"] = "invalid_auth"
+            except RegazRateLimitError:
+                errors["base"] = "rate_limited"
             except (RegazApiError, aiohttp.ClientError, TimeoutError):
                 errors["base"] = "cannot_connect"
             else:

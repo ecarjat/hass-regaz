@@ -30,7 +30,8 @@
       "cannot_connect": "Failed to connect to REGAZ",
       "invalid_auth": "Invalid REGAZ credentials",
       "invalid_code": "The verification code is invalid or has expired",
-      "session_expired": "The REGAZ session expired. Start sign-in again"
+      "session_expired": "The REGAZ session expired. Start sign-in again",
+      "rate_limited": "REGAZ has temporarily limited sign-in attempts. Wait 10 minutes before trying again."
     },
     "abort": {
       "already_configured": "This REGAZ account is already configured",

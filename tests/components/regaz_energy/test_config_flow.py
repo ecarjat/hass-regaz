@@ -164,6 +164,21 @@ async def test_rejected_email_code_leaves_the_flow_open(
 
 
 @pytest.mark.asyncio
+async def test_rate_limit_has_actionable_error(
+    recorder_mock, hass, enable_custom_integrations, aioclient_mock
+) -> None:
+    aioclient_mock.post(_LOGIN_URL, status=429)
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": SOURCE_USER}
+    )
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], _CREDENTIALS
+    )
+    assert result["type"] == FlowResultType.FORM
+    assert result["errors"] == {"base": "rate_limited"}
+
+
+@pytest.mark.asyncio
 async def test_login_timeout_is_a_connection_error(
     recorder_mock, hass, enable_custom_integrations, aioclient_mock
 ) -> None:

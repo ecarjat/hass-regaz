@@ -32,6 +32,10 @@ class RegazInvalidCodeError(RegazAuthError):
     """The email code or its challenge was rejected."""
 
 
+class RegazRateLimitError(RegazApiError):
+    """REGAZ has temporarily limited sign-in attempts."""
+
+
 class RegazForbiddenError(RegazApiError):
     """Request forbidden."""
 
@@ -95,6 +99,8 @@ class RegazApiClient:
                         return challenge
             if response.status == 401:
                 raise RegazAuthError("Invalid REGAZ credentials")
+            if response.status == 429:
+                raise RegazRateLimitError("REGAZ temporarily limited sign-in attempts")
             raise RegazRequestError(response.status, "REGAZ sign-in failed", url)
 
     async def async_verify_code(self, challenge: str, code: str) -> None:
