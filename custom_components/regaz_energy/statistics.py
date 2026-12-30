@@ -121,7 +121,9 @@ async def async_import_daily_history(
         or end.isoformat() < previous.get("end_date", "")
     ):
         raise HomeAssistantError(
-            "Repeat imports must keep the original start date and include the previously imported end date"
+            "Repeat imports must keep the original start date "
+            f"{previous.get('start_date')} and include the previously imported "
+            f"end date {previous.get('end_date')} or later."
         )
 
     rows: list[dict[str, Any]] = []

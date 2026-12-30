@@ -60,10 +60,12 @@ async def test_import_is_repeatable_and_revises_following_totals(hass):
         assert [row["start"] for row in recorded[1][1]] == [
             row["start"] for row in recorded[3][1]
         ]
-        with pytest.raises(HomeAssistantError, match="original start date"):
+        with pytest.raises(HomeAssistantError, match="original start date") as error:
             await async_import_daily_history(
                 hass, "entry123", api, "home", date(2025, 10, 29), date(2025, 10, 29)
             )
+        assert "2025-10-28" in str(error.value)
+        assert "2025-10-29" in str(error.value)
     assert len(recorded) == 4
 
 
