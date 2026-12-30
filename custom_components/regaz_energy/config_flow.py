@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
+import logging
 from typing import Any
 
 import aiohttp
@@ -32,6 +33,7 @@ from .api import (
     RegazAuthError,
     RegazInvalidCodeError,
     RegazRateLimitError,
+    RegazRequestError,
 )
 from .const import (
     CONF_UPDATE_INTERVAL_HOURS,
@@ -44,6 +46,7 @@ from .const import (
 _CONF_CODE = "code"
 _CONF_RESTART_LOGIN = "restart_login"
 _SECRET_INPUT = TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD))
+_LOGGER = logging.getLogger(__name__)
 
 
 class RegazEnergyConfigFlow(ConfigFlow, domain=DOMAIN):
@@ -108,7 +111,11 @@ class RegazEnergyConfigFlow(ConfigFlow, domain=DOMAIN):
                 errors["base"] = "invalid_auth"
             except RegazRateLimitError:
                 errors["base"] = "rate_limited"
-            except (RegazApiError, aiohttp.ClientError, TimeoutError):
+            except RegazRequestError as err:
+                _LOGGER.warning("REGAZ sign-in failed with HTTP status %s", err.status)
+                errors["base"] = "cannot_connect"
+            except (RegazApiError, aiohttp.ClientError, TimeoutError) as err:
+                _LOGGER.warning("REGAZ sign-in failed (%s)", type(err).__name__)
                 errors["base"] = "cannot_connect"
             else:
                 return await self._async_finish_login(me)
@@ -155,7 +162,15 @@ class RegazEnergyConfigFlow(ConfigFlow, domain=DOMAIN):
                     errors[_CONF_CODE] = "invalid_code"
                 except RegazAuthError:
                     errors["base"] = "session_expired"
-                except (RegazApiError, aiohttp.ClientError, TimeoutError):
+                except RegazRequestError as err:
+                    _LOGGER.warning(
+                        "REGAZ verification failed with HTTP status %s", err.status
+                    )
+                    errors["base"] = "cannot_connect"
+                except (RegazApiError, aiohttp.ClientError, TimeoutError) as err:
+                    _LOGGER.warning(
+                        "REGAZ verification failed (%s)", type(err).__name__
+                    )
                     errors["base"] = "cannot_connect"
                 else:
                     return await self._async_finish_login(me)
