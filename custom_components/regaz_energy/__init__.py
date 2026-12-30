@@ -9,14 +9,13 @@ from datetime import date
 import voluptuous as vol
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import HomeAssistant, ServiceCall
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 from homeassistant.helpers.aiohttp_client import async_create_clientsession
 from homeassistant.helpers.service import async_register_admin_service
 
 from .api import RegazApiClient
-from .const import DEFAULT_BASE_URL, DOMAIN, PLATFORMS
+from .const import DATA_SESSION_COOKIES, DEFAULT_BASE_URL, DOMAIN, PLATFORMS
 from .coordinator import RegazDataUpdateCoordinator
 from .statistics import async_import_daily_history
 
@@ -66,12 +65,13 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up REGAZ Energy from a config entry."""
-    # Authentication is cookie-based; isolate each account from the shared jar.
-    session = async_create_clientsession(hass)
+    cookie_jar = hass.data.get(DATA_SESSION_COOKIES, {}).get(entry.unique_id)
+    if cookie_jar is None:
+        raise ConfigEntryAuthFailed("Reconnect to REGAZ to start a new session")
+
+    session = async_create_clientsession(hass, cookie_jar=cookie_jar)
     api = RegazApiClient(
         session,
-        username=entry.data[CONF_USERNAME],
-        password=entry.data[CONF_PASSWORD],
         base_url=entry.data.get("base_url", DEFAULT_BASE_URL),
     )
 
@@ -93,6 +93,11 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if unload_ok:
         hass.data[DOMAIN].pop(entry.entry_id, None)
     return unload_ok
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Forget the account's session when its config entry is removed."""
+    hass.data.get(DATA_SESSION_COOKIES, {}).pop(entry.unique_id, None)
 
 
 async def async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:

@@ -16,6 +16,9 @@ from .const import DEFAULT_BASE_URL
 
 _LOGGER = logging.getLogger(__name__)
 
+_PROFILE_PATH = "api/authentication/me"
+_AUTH_HEADERS = {"X-Requested-With": "XMLHttpRequest"}
+
 
 class RegazApiError(Exception):
     """Base REGAZ API error."""
@@ -23,6 +26,10 @@ class RegazApiError(Exception):
 
 class RegazAuthError(RegazApiError):
     """Authentication failed or session expired."""
+
+
+class RegazInvalidCodeError(RegazAuthError):
+    """The email code or its challenge was rejected."""
 
 
 class RegazForbiddenError(RegazApiError):
@@ -52,19 +59,12 @@ class RegazApiClient:
         self,
         session: aiohttp.ClientSession,
         *,
-        username: str,
-        password: str,
         base_url: str = DEFAULT_BASE_URL,
         timeout_seconds: int = 20,
     ) -> None:
         self._session = session
-        self._username = username
-        self._password = password
         self._base_url = base_url.rstrip("/")
         self._timeout = aiohttp.ClientTimeout(total=timeout_seconds)
-        self._authenticated = False
-        self._auth_generation = 0
-        self._login_lock = asyncio.Lock()
 
     def _url(self, path: str) -> str:
         return f"{self._base_url}/{path.lstrip('/')}"
@@ -75,45 +75,45 @@ class RegazApiClient:
         except Exception:
             return await response.text()
 
-    async def async_authenticate(
-        self, *, force: bool = False, unless_generation_changed: int | None = None
-    ) -> None:
-        """Authenticate and establish session cookies."""
-        if self._authenticated and not force:
-            return
-
-        async with self._login_lock:
-            if (
-                unless_generation_changed is not None
-                and self._auth_generation != unless_generation_changed
-            ):
-                return
-            if self._authenticated and not force:
-                return
-
-            url = self._url("api/authentication/login_check")
-            async with self._session.post(
-                url,
-                json={"username": self._username, "password": self._password},
-                timeout=self._timeout,
-            ) as response:
-                if response.status == 204:
-                    self._authenticated = True
-                    self._auth_generation += 1
-                    return
-
+    async def async_start_login(self, username: str, password: str) -> str | None:
+        """Submit credentials and return an email challenge if required."""
+        url = self._url("api/authentication/login_check")
+        async with self._session.post(
+            url,
+            json={"username": username, "password": password},
+            headers=_AUTH_HEADERS,
+            allow_redirects=False,
+            timeout=self._timeout,
+        ) as response:
+            if response.status == 204:
+                return None
+            if response.status == 200:
                 payload = await self._decode_payload(response)
-                message = (
-                    payload.get("message", "Authentication failed")
-                    if isinstance(payload, dict)
-                    else str(payload)
-                )
+                if isinstance(payload, dict) and payload.get("mfa") is True:
+                    challenge = payload.get("challenge")
+                    if isinstance(challenge, str) and challenge:
+                        return challenge
+            if response.status == 401:
+                raise RegazAuthError("Invalid REGAZ credentials")
+            raise RegazRequestError(response.status, "REGAZ sign-in failed", url)
 
-                if response.status == 401:
-                    raise RegazAuthError(message)
-                if response.status == 403:
-                    raise RegazForbiddenError(message)
-                raise RegazRequestError(response.status, message, url)
+    async def async_verify_code(self, challenge: str, code: str) -> None:
+        """Complete email verification and receive the authenticated cookies."""
+        url = self._url("api/authentication/mfa/verify")
+        async with self._session.post(
+            url,
+            json={"challenge": challenge, "code": code},
+            headers=_AUTH_HEADERS,
+            allow_redirects=False,
+            timeout=self._timeout,
+        ) as response:
+            if response.status == 204:
+                return
+            if response.status in (400, 401, 403, 422):
+                raise RegazInvalidCodeError("REGAZ rejected the email code")
+            raise RegazRequestError(
+                response.status, "REGAZ email verification failed", url
+            )
 
     async def _request_json(
         self,
@@ -121,11 +121,7 @@ class RegazApiClient:
         path: str,
         *,
         params: dict[str, Any] | None = None,
-        retry_auth: bool = True,
     ) -> Any:
-        await self.async_authenticate()
-        auth_generation = self._auth_generation
-
         url = self._url(path)
         async with self._session.request(
             method,
@@ -133,27 +129,12 @@ class RegazApiClient:
             params=params,
             timeout=self._timeout,
         ) as response:
-            if response.status in (401, 403):
-                if retry_auth:
-                    await self.async_authenticate(
-                        force=True, unless_generation_changed=auth_generation
-                    )
-                    return await self._request_json(
-                        method,
-                        path,
-                        params=params,
-                        retry_auth=False,
-                    )
-
-                payload = await self._decode_payload(response)
-                message = (
-                    payload.get("message", "Unauthorized")
-                    if isinstance(payload, dict)
-                    else str(payload)
-                )
-                if response.status == 401:
-                    raise RegazAuthError(message)
-                raise RegazForbiddenError(message)
+            if response.status == 401 or (
+                path == _PROFILE_PATH and response.status == 403
+            ):
+                raise RegazAuthError("REGAZ session is no longer valid")
+            if response.status == 403:
+                raise RegazForbiddenError("REGAZ denied access to this resource")
 
             if response.status >= 400:
                 payload = await self._decode_payload(response)
@@ -171,10 +152,18 @@ class RegazApiClient:
     async def async_get_me(self, *, extra: bool = True) -> dict[str, Any]:
         payload = await self._request_json(
             "GET",
-            "api/authentication/me",
+            _PROFILE_PATH,
             params={"extra": str(extra).lower()},
         )
-        return payload if isinstance(payload, dict) else {}
+        if (
+            not isinstance(payload, dict)
+            or not isinstance(payload.get("uuid"), str)
+            or not payload["uuid"]
+        ):
+            raise RegazRequestError(
+                200, "Invalid REGAZ account response", self._url(_PROFILE_PATH)
+            )
+        return payload
 
     async def async_get_pce(self, home_uuid: str) -> dict[str, Any]:
         payload = await self._request_json(

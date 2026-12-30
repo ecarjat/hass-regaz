@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
-import asyncio
-import pytest
 from unittest.mock import AsyncMock
+
+import pytest
 
 pytest.importorskip("homeassistant")
 
 from custom_components.regaz_energy.api import (
     RegazApiClient,
     RegazAuthError,
+    RegazInvalidCodeError,
     RegazRequestError,
 )
 
@@ -43,15 +44,18 @@ class FakeContextManager:
 class FakeSession:
     def __init__(self, responses):
         self.responses = responses
+        self.calls = []
 
     def _next(self):
         assert self.responses
         return FakeContextManager(self.responses.pop(0))
 
     def post(self, url, **kwargs):
+        self.calls.append(("POST", url, kwargs.get("json")))
         return self._next()
 
     def request(self, method, url, **kwargs):
+        self.calls.append((method, url, kwargs.get("json")))
         return self._next()
 
 
@@ -60,12 +64,9 @@ async def test_authentication_success_then_get_me() -> None:
     session = FakeSession(
         [FakeResponse(204), FakeResponse(200, {"uuid": "acc", "homes": []})]
     )
-    client = RegazApiClient(
-        session,
-        username="user@example.com",
-        password="secret",
-    )
+    client = RegazApiClient(session)
 
+    assert await client.async_start_login("user@example.com", "secret") is None
     payload = await client.async_get_me(extra=True)
 
     assert payload["uuid"] == "acc"
@@ -74,26 +75,39 @@ async def test_authentication_success_then_get_me() -> None:
 @pytest.mark.asyncio
 async def test_authentication_failure_raises_auth_error() -> None:
     session = FakeSession([FakeResponse(401, {"message": "Identifiants invalides."})])
-    client = RegazApiClient(
-        session,
-        username="user@example.com",
-        password="bad",
-    )
+    client = RegazApiClient(session)
 
     with pytest.raises(RegazAuthError):
-        await client.async_authenticate(force=True)
+        await client.async_start_login("user@example.com", "bad")
+
+
+@pytest.mark.asyncio
+async def test_mfa_login_survives_an_incorrect_code() -> None:
+    session = FakeSession(
+        [
+            FakeResponse(200, {"mfa": True, "challenge": "pending", "resendDelay": 60}),
+            FakeResponse(400),
+            FakeResponse(204),
+            FakeResponse(200, {"uuid": "acc"}),
+        ]
+    )
+    client = RegazApiClient(session)
+
+    challenge = await client.async_start_login("user@example.com", "secret")
+    assert challenge == "pending"
+    with pytest.raises(RegazInvalidCodeError):
+        await client.async_verify_code(challenge, "000000")
+    await client.async_verify_code(challenge, "012345")
+    assert await client.async_get_me() == {"uuid": "acc"}
+    assert [method for method, _, _ in session.calls] == ["POST", "POST", "POST", "GET"]
+    assert session.calls[2][1].endswith("/api/authentication/mfa/verify")
+    assert session.calls[2][2] == {"challenge": "pending", "code": "012345"}
 
 
 @pytest.mark.asyncio
 async def test_get_me_server_error_maps_request_error() -> None:
-    session = FakeSession(
-        [FakeResponse(204), FakeResponse(500, {"message": "Internal Server Error"})]
-    )
-    client = RegazApiClient(
-        session,
-        username="user@example.com",
-        password="secret",
-    )
+    session = FakeSession([FakeResponse(500, {"message": "Internal Server Error"})])
+    client = RegazApiClient(session)
 
     with pytest.raises(RegazRequestError):
         await client.async_get_me(extra=True)
@@ -101,7 +115,7 @@ async def test_get_me_server_error_maps_request_error() -> None:
 
 @pytest.mark.asyncio
 async def test_snapshot_preserves_meter_when_statistics_endpoint_fails() -> None:
-    client = RegazApiClient(FakeSession([]), username="user", password="secret")
+    client = RegazApiClient(FakeSession([]))
     client.async_get_me = AsyncMock(return_value={"homes": [{"uuid": "home"}]})
     client.async_get_pce = AsyncMock(return_value={})
     client.async_get_meter_info = AsyncMock(return_value={"valeurPrecise": 123})
@@ -119,23 +133,19 @@ async def test_snapshot_preserves_meter_when_statistics_endpoint_fails() -> None
 
 @pytest.mark.asyncio
 async def test_snapshot_rejects_absent_home_uuid() -> None:
-    client = RegazApiClient(FakeSession([]), username="user", password="secret")
+    client = RegazApiClient(FakeSession([]))
     client.async_get_me = AsyncMock(return_value={"homes": [{}]})
     with pytest.raises(RegazRequestError):
         await client.async_get_home_snapshot()
 
 
 @pytest.mark.asyncio
-async def test_concurrent_expired_requests_only_reauthenticate_once() -> None:
-    session = FakeSession([FakeResponse(204)])
-    client = RegazApiClient(session, username="user", password="secret")
-    client._authenticated = True
-    client._auth_generation = 1
-    await asyncio.gather(
-        *(
-            client.async_authenticate(force=True, unless_generation_changed=1)
-            for _ in range(3)
-        )
-    )
-    assert client._auth_generation == 2
-    assert not session.responses
+@pytest.mark.parametrize("status", [401, 403])
+async def test_expired_session_never_sends_a_background_code(status) -> None:
+    session = FakeSession([FakeResponse(status)])
+    client = RegazApiClient(session)
+
+    with pytest.raises(RegazAuthError):
+        await client.async_get_home_snapshot()
+
+    assert [method for method, _, _ in session.calls] == ["GET"]

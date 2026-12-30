@@ -2,156 +2,189 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-import logging
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from typing import Any
 
 import aiohttp
 import voluptuous as vol
 
 from homeassistant import config_entries
-from homeassistant.config_entries import ConfigEntry, ConfigFlow, OptionsFlow
+from homeassistant.config_entries import (
+    SOURCE_REAUTH,
+    ConfigEntry,
+    ConfigFlow,
+    OptionsFlow,
+)
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import callback
 from homeassistant.data_entry_flow import FlowResult
+from homeassistant.helpers.aiohttp_client import async_create_clientsession
+from homeassistant.helpers.selector import (
+    TextSelector,
+    TextSelectorConfig,
+    TextSelectorType,
+)
 
-from .api import RegazApiClient, RegazApiError, RegazAuthError
+from .api import RegazApiClient, RegazApiError, RegazAuthError, RegazInvalidCodeError
 from .const import (
     CONF_UPDATE_INTERVAL_HOURS,
+    DATA_SESSION_COOKIES,
     DEFAULT_BASE_URL,
     DEFAULT_UPDATE_INTERVAL_HOURS,
     DOMAIN,
 )
 
-_LOGGER = logging.getLogger(__name__)
-
-
-class CannotConnect(Exception):
-    """Error to indicate we cannot connect."""
-
-
-class InvalidAuth(Exception):
-    """Error to indicate there is invalid auth."""
-
-
-async def _async_validate_user_input(user_input: Mapping[str, str]) -> dict[str, str]:
-    """Validate user input against REGAZ endpoints."""
-    async with aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar()) as session:
-        api = RegazApiClient(
-            session,
-            username=user_input[CONF_USERNAME],
-            password=user_input[CONF_PASSWORD],
-            base_url=DEFAULT_BASE_URL,
-        )
-
-        try:
-            await api.async_authenticate(force=True)
-            me = await api.async_get_me(extra=True)
-        except RegazAuthError as err:
-            raise InvalidAuth from err
-        except RegazApiError as err:
-            raise CannotConnect from err
-        except (aiohttp.ClientError, TimeoutError) as err:
-            raise CannotConnect from err
-
-    account_uuid = str(me.get("uuid") or user_input[CONF_USERNAME])
-    title = str(me.get("email") or user_input[CONF_USERNAME])
-    return {"account_uuid": account_uuid, "title": title}
+_CONF_CODE = "code"
+_CONF_RESTART_LOGIN = "restart_login"
+_SECRET_INPUT = TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD))
 
 
 class RegazEnergyConfigFlow(ConfigFlow, domain=DOMAIN):
     """Handle a config flow for REGAZ Energy."""
 
     VERSION = 1
+    _challenge: str | None = None
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
         """Handle user initiated flow."""
+        return await self._async_step_credentials(user_input)
+
+    async def async_step_reauth(self, entry_data: Mapping[str, Any]) -> FlowResult:
+        """Start reauthentication for an existing entry."""
+        return await self.async_step_reauth_confirm()
+
+    async def async_step_reauth_confirm(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Gather credentials for an existing entry."""
+        return await self._async_step_credentials(user_input)
+
+    @contextmanager
+    def _login_api(self) -> Iterator[RegazApiClient]:
+        """Use the flow's cookies with Home Assistant's shared connector."""
+        session = async_create_clientsession(
+            self.hass, auto_cleanup=False, cookie_jar=self._cookie_jar
+        )
+        try:
+            yield RegazApiClient(session, base_url=self._base_url)
+        finally:
+            session.detach()
+
+    async def _async_step_credentials(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Start sign-in when the user submits credentials."""
         errors: dict[str, str] = {}
+        reauth_entry = (
+            self._get_reauth_entry() if self.source == SOURCE_REAUTH else None
+        )
 
         if user_input is not None:
+            self._username = user_input[CONF_USERNAME]
+            self._base_url = (
+                reauth_entry.data.get("base_url", DEFAULT_BASE_URL)
+                if reauth_entry is not None
+                else DEFAULT_BASE_URL
+            )
+            self._cookie_jar = aiohttp.CookieJar()
             try:
-                info = await _async_validate_user_input(user_input)
-            except InvalidAuth:
+                with self._login_api() as api:
+                    self._challenge = await api.async_start_login(
+                        self._username, user_input[CONF_PASSWORD]
+                    )
+                    if self._challenge is not None:
+                        return await self.async_step_email_code()
+                    me = await api.async_get_me()
+            except RegazAuthError:
                 errors["base"] = "invalid_auth"
-            except CannotConnect:
+            except (RegazApiError, aiohttp.ClientError, TimeoutError):
                 errors["base"] = "cannot_connect"
-            except Exception:  # pragma: no cover - defensive fallback
-                _LOGGER.exception("Unexpected exception in async_step_user")
-                errors["base"] = "unknown"
             else:
-                await self.async_set_unique_id(info["account_uuid"])
-                self._abort_if_unique_id_configured()
-                return self.async_create_entry(
-                    title=info["title"],
-                    data={
-                        CONF_USERNAME: user_input[CONF_USERNAME],
-                        CONF_PASSWORD: user_input[CONF_PASSWORD],
-                    },
-                )
+                return await self._async_finish_login(me)
+
+        schema = vol.Schema(
+            {
+                vol.Required(CONF_USERNAME): str,
+                vol.Required(CONF_PASSWORD): _SECRET_INPUT,
+            }
+        )
+        if reauth_entry is not None:
+            schema = self.add_suggested_values_to_schema(
+                schema, {CONF_USERNAME: reauth_entry.data.get(CONF_USERNAME, "")}
+            )
 
         return self.async_show_form(
-            step_id="user",
+            step_id="reauth_confirm" if reauth_entry is not None else "user",
+            data_schema=schema,
+            errors=errors,
+        )
+
+    async def async_step_email_code(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Verify the code in the cookie jar that started the challenge."""
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            if user_input.get(_CONF_RESTART_LOGIN):
+                self._challenge = None
+                self._cookie_jar.clear()
+                return await self._async_step_credentials()
+
+            code = user_input.get(_CONF_CODE, "").strip()
+            if self._challenge is not None and not code:
+                errors[_CONF_CODE] = "invalid_code"
+            else:
+                try:
+                    with self._login_api() as api:
+                        if self._challenge is not None:
+                            await api.async_verify_code(self._challenge, code)
+                            self._challenge = None
+                        me = await api.async_get_me()
+                except RegazInvalidCodeError:
+                    errors[_CONF_CODE] = "invalid_code"
+                except RegazAuthError:
+                    errors["base"] = "session_expired"
+                except (RegazApiError, aiohttp.ClientError, TimeoutError):
+                    errors["base"] = "cannot_connect"
+                else:
+                    return await self._async_finish_login(me)
+
+        return self.async_show_form(
+            step_id="email_code",
             data_schema=vol.Schema(
                 {
-                    vol.Required(CONF_USERNAME): str,
-                    vol.Required(CONF_PASSWORD): str,
+                    vol.Optional(_CONF_CODE): _SECRET_INPUT,
+                    vol.Optional(_CONF_RESTART_LOGIN, default=False): bool,
                 }
             ),
             errors=errors,
         )
 
-    async def async_step_reauth(self, entry_data: Mapping[str, Any]) -> FlowResult:
-        """Handle reauth flow start."""
-        return await self.async_step_reauth_confirm()
-
-    async def async_step_reauth_confirm(
-        self,
-        user_input: dict[str, Any] | None = None,
-    ) -> FlowResult:
-        """Confirm reauth flow."""
-        errors: dict[str, str] = {}
-        reauth_entry = self._get_reauth_entry()
-
-        if user_input is not None:
-            try:
-                info = await _async_validate_user_input(user_input)
-            except InvalidAuth:
-                errors["base"] = "invalid_auth"
-            except CannotConnect:
-                errors["base"] = "cannot_connect"
-            except Exception:  # pragma: no cover - defensive fallback
-                _LOGGER.exception("Unexpected exception in async_step_reauth_confirm")
-                errors["base"] = "unknown"
-            else:
-                await self.async_set_unique_id(info["account_uuid"])
-                self._abort_if_unique_id_mismatch(reason="wrong_account")
-                return self.async_update_reload_and_abort(
-                    reauth_entry,
-                    data_updates={
-                        CONF_USERNAME: user_input[CONF_USERNAME],
-                        CONF_PASSWORD: user_input[CONF_PASSWORD],
-                    },
-                )
-
-        schema = vol.Schema(
-            {
-                vol.Required(CONF_USERNAME): str,
-                vol.Required(CONF_PASSWORD): str,
-            }
+    async def _async_finish_login(self, me: dict[str, Any]) -> FlowResult:
+        """Hand off the verified cookies after checking the account identity."""
+        account_uuid = me["uuid"]
+        await self.async_set_unique_id(account_uuid)
+        data = {CONF_USERNAME: self._username}
+        reauth_entry = (
+            self._get_reauth_entry() if self.source == SOURCE_REAUTH else None
         )
+        if reauth_entry is None:
+            self._abort_if_unique_id_configured()
+        else:
+            self._abort_if_unique_id_mismatch(reason="wrong_account")
+            data = reauth_entry.data | data
+            data.pop(CONF_PASSWORD, None)
 
-        if reauth_entry:
-            schema = self.add_suggested_values_to_schema(
-                schema,
-                {CONF_USERNAME: reauth_entry.data.get(CONF_USERNAME, "")},
-            )
-
-        return self.async_show_form(
-            step_id="reauth_confirm",
-            data_schema=schema,
-            errors=errors,
+        cookie_jars = self.hass.data.setdefault(DATA_SESSION_COOKIES, {})
+        cookie_jars[account_uuid] = self._cookie_jar
+        if reauth_entry is not None:
+            return self.async_update_reload_and_abort(reauth_entry, data=data)
+        return self.async_create_entry(
+            title=me.get("email") or self._username,
+            data=data,
         )
 
     @staticmethod

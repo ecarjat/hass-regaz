@@ -7,7 +7,7 @@ Repository: `https://github.com/ecarjat/hass-regaz`
 ## Features
 
 - Home Assistant custom integration domain: `regaz_energy`
-- Config flow authentication with REGAZ username/password
+- Config flow authentication with REGAZ credentials and email verification
 - 24-hour polling by default (configurable in options)
 - Current-home-only scope (first home returned by REGAZ API)
 - Core sensors:
@@ -41,6 +41,11 @@ Use the UI config flow and provide:
 
 - `username` (REGAZ portal login)
 - `password`
+
+Enter the verification code REGAZ emails you when prompted. Home Assistant uses
+the verified session for polling and integration reloads. The integration keeps
+the session in memory. If the session expires or Home Assistant restarts, open
+the REGAZ reauthentication prompt in **Settings → Devices & services**.
 
 Options:
 
@@ -109,7 +114,8 @@ pip install -r requirements-dev.txt
 
 ## Reverse-Engineering Toolkit
 
-The toolkit is in `/tools`:
+The toolkit is in `/tools`. The standalone client requires a password-only
+account.
 
 - `regaz_client.py`: async cookie-session API client
 - `regaz_api_probe.py`: probing CLI
@@ -130,7 +136,9 @@ Optional arguments:
 
 ## API Caveats
 
-- Login endpoint returns `204` on success (`/api/authentication/login_check`) and sets auth cookies.
+- Password-only login returns `204` from `/api/authentication/login_check`. When
+  email verification is required, the same endpoint returns a challenge and a
+  successful `/api/authentication/mfa/verify` request returns `204`.
 - Invalid credentials return `401`.
 - Unauthenticated requests to protected endpoints return `403`.
 - Day-level stats endpoint requires `year` and `month` query params:

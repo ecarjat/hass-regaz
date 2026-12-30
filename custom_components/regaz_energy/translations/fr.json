@@ -16,12 +16,21 @@
           "username": "Identifiant",
           "password": "Mot de passe"
         }
+      },
+      "email_code": {
+        "title": "Code de vérification REGAZ",
+        "description": "Saisissez le code envoyé par REGAZ par e-mail. Pour obtenir un nouveau code, recommencez la connexion.",
+        "data": {
+          "code": "Code de vérification",
+          "restart_login": "Recommencer la connexion"
+        }
       }
     },
     "error": {
       "cannot_connect": "Impossible de se connecter à REGAZ",
       "invalid_auth": "Identifiants REGAZ invalides",
-      "unknown": "Erreur inattendue"
+      "invalid_code": "Le code est invalide ou a expiré",
+      "session_expired": "La session REGAZ a expiré. Recommencez la connexion"
     },
     "abort": {
       "already_configured": "Ce compte REGAZ est déjà configuré",

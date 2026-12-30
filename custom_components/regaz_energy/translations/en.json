@@ -16,12 +16,21 @@
           "username": "Username",
           "password": "Password"
         }
+      },
+      "email_code": {
+        "title": "REGAZ verification code",
+        "description": "Enter the code REGAZ sent to your email address. To request a new code, start sign-in again.",
+        "data": {
+          "code": "Verification code",
+          "restart_login": "Start sign-in again"
+        }
       }
     },
     "error": {
       "cannot_connect": "Failed to connect to REGAZ",
       "invalid_auth": "Invalid REGAZ credentials",
-      "unknown": "Unexpected error"
+      "invalid_code": "The verification code is invalid or has expired",
+      "session_expired": "The REGAZ session expired. Start sign-in again"
     },
     "abort": {
       "already_configured": "This REGAZ account is already configured",
